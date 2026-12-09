@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"net"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
@@ -62,6 +64,64 @@ func TestConnReadKeepsRemainderWhenBufferIsShort(t *testing.T) {
 	}
 	if got := string(b[:n]); got != "o" {
 		t.Fatalf("third Read() = %q, want %q", got, "o")
+	}
+}
+
+// TestReceiveKeepsOrderAfterStop covers a reader still waiting for a packet while the Conn closes:
+// a packet completed after stop must not overtake one already queued in pending.
+func TestReceiveKeepsOrderAfterStop(t *testing.T) {
+	for range 200 {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		ch := &dataChannel{
+			message:  &message{},
+			packets:  make(chan []byte),
+			close:    make(chan struct{}),
+			readDone: make(chan struct{}),
+		}
+		conn := &Conn{ctx: ctx}
+		conn.storeChannel(MessageReliabilityReliable, ch)
+
+		ch.stop()
+		if err := ch.handleMessage([]byte("\x00first")); err != nil {
+			t.Fatalf("handleMessage(first) error = %v", err)
+		}
+		got := make(chan string, 1)
+		go func() {
+			pk, _ := conn.ReadPacket()
+			got <- string(pk)
+		}()
+		runtime.Gosched()
+		if err := ch.handleMessage([]byte("\x00second")); err != nil {
+			t.Fatalf("handleMessage(second) error = %v", err)
+		}
+		ch.endRead()
+		cancel(net.ErrClosed)
+		if pk := <-got; pk != "first" {
+			t.Fatalf("ReadPacket() = %q, want %q", pk, "first")
+		}
+	}
+}
+
+// A closed Conn can be retained, so packets it has returned must not stay reachable from the queue.
+func TestTakePendingReleasesPackets(t *testing.T) {
+	first, second := []byte("first"), []byte("second")
+	backing := [][]byte{first, second}
+	ch := &dataChannel{pending: backing}
+
+	if pk, ok := ch.takePending(); !ok || string(pk) != "first" {
+		t.Fatalf("takePending() = %q, %v", pk, ok)
+	}
+	if backing[0] != nil {
+		t.Fatal("taken packet is still referenced by the queue's backing array")
+	}
+	if _, ok := ch.takePending(); !ok {
+		t.Fatal("second takePending() found nothing")
+	}
+	if ch.pending != nil {
+		t.Fatalf("empty queue keeps its backing array: %#v", ch.pending)
+	}
+	if pk, ok := ch.takePending(); ok {
+		t.Fatalf("takePending() on an empty queue = %q", pk)
 	}
 }
 
@@ -199,7 +259,7 @@ func TestDescriptionDefaultCandidate(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			got, ok := (description{candidates: test.candidates}).defaultCandidate()
+			got, ok := (Description{Candidates: test.candidates}).defaultCandidate()
 			if ok != test.wantOK {
 				t.Fatalf("defaultCandidate() selection = %t, want %t", ok, test.wantOK)
 			}
@@ -227,13 +287,13 @@ func TestTypePreference(t *testing.T) {
 }
 
 func TestDescriptionEncodeKeepsDummyAddressForHostnameCandidate(t *testing.T) {
-	data, err := (description{
-		ice: webrtc.ICEParameters{UsernameFragment: "ufrag", Password: "password"},
-		dtls: webrtc.DTLSParameters{Fingerprints: []webrtc.DTLSFingerprint{{
+	data, err := (Description{
+		ICE: webrtc.ICEParameters{UsernameFragment: "ufrag", Password: "password"},
+		DTLS: webrtc.DTLSParameters{Fingerprints: []webrtc.DTLSFingerprint{{
 			Algorithm: "sha-256",
 			Value:     "fingerprint",
 		}}},
-		candidates: []webrtc.ICECandidate{
+		Candidates: []webrtc.ICECandidate{
 			{
 				Protocol:  webrtc.ICEProtocolUDP,
 				Component: uint16(webrtc.ICEComponentRTP),
@@ -249,7 +309,7 @@ func TestDescriptionEncodeKeepsDummyAddressForHostnameCandidate(t *testing.T) {
 				Port:      40001,
 			},
 		},
-	}).encode()
+	}).Encode()
 	if err != nil {
 		t.Fatalf("encode() error = %v", err)
 	}
@@ -277,12 +337,39 @@ func TestParseDescriptionRejectsMessageSizesWithoutFragmentPayload(t *testing.T)
 			media.WithValueAttribute("setup", "actpass")
 			media.WithValueAttribute("max-message-size", max)
 
-			_, err := parseDescription(&sdp.SessionDescription{
+			_, err := ParseDescription(&sdp.SessionDescription{
 				MediaDescriptions: []*sdp.MediaDescription{media},
 			})
 			if err == nil {
 				t.Fatalf("parseDescription() error = nil, want error for max-message-size %s", max)
 			}
 		})
+	}
+}
+
+// TestLatencyExcludesDelayedAcknowledgement checks that Latency reports the network round trip,
+// not a data round trip stretched by the peer's delayed SCTP acknowledgement.
+func TestLatencyExcludesDelayedAcknowledgement(t *testing.T) {
+	client, server := newMemorySignalingPair("client", "server")
+	t.Cleanup(client.close)
+	t.Cleanup(server.close)
+	_, clientConn, serverConn := dialAcceptedListener(t, client, server)
+
+	// A receiver acknowledges every second packet at once and holds the acknowledgement of the
+	// other until the next one arrives (RFC 9260 section 6.2). Paced one-way messages, like a
+	// client's input sent once per tick, therefore give SCTP round-trip samples that each include
+	// the send interval, however close the peers are.
+	const interval = 50 * time.Millisecond
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for range 20 {
+		checkConnPayload(t, clientConn, serverConn, []byte("tick"))
+		<-ticker.C
+	}
+
+	// Host candidates on one machine answer ICE connectivity checks far within this bound.
+	const limit = interval / 5
+	if latency := clientConn.Latency(); latency <= 0 || latency >= limit {
+		t.Fatalf("Latency() = %v, want within (0, %v); SCTP SRTT is %.1fms", latency, limit, clientConn.sctp.Stats().SmoothedRoundTripTime*1000)
 	}
 }

@@ -49,7 +49,7 @@ type Conn struct {
 
 	// description is the local session description for the Conn.
 	// newConn builds it from the local parameters of each underlying transport.
-	description *description
+	description *Description
 
 	// publicKey is the public key which identifies the remote entity behind this Conn.
 	publicKey *ecdsa.PublicKey
@@ -134,11 +134,18 @@ func (conn *Conn) Receive(r MessageReliability) ([]byte, error) {
 	if r >= messageReliabilityCapacity {
 		return nil, fmt.Errorf("invalid message reliability: %d", r)
 	}
+	ch := conn.channel(r)
 	select {
-	case <-conn.ctx.Done():
-		return nil, errors.Join(context.Cause(conn.ctx), net.ErrClosed)
-	case pk := <-conn.channel(r).packets:
+	case pk := <-ch.packets:
 		return pk, nil
+	case <-conn.ctx.Done():
+		// Messages that arrived before the closure come first, so the final one a remote peer
+		// sends before closing, such as a disconnect, is not lost.
+		<-ch.readDone
+		if pk, ok := ch.takePending(); ok {
+			return pk, nil
+		}
+		return nil, errors.Join(context.Cause(conn.ctx), net.ErrClosed)
 	}
 }
 
@@ -247,10 +254,21 @@ func closedWriteError(cause error) error {
 	return errors.Join(net.ErrClosed, cause)
 }
 
-// Latency returns the current latency to the remote connection as half the Smoothed Round Trip Time (SRTT)
-// from the statistics of the SCTP transport.
+// Latency returns the current latency to the remote connection as half the current round trip time
+// (RTT) of the selected ICE candidate pair, which is also what the vanilla client reports as its ping.
+// ICE measures it with the connectivity and consent checks that both peers answer immediately, and
+// refreshes it every keepalive interval. If no candidate pair is selected or it has not been measured,
+// Latency returns 0.
+//
+// The Smoothed Round Trip Time of the SCTP transport is not used, because each SCTP sample also
+// includes the time the peer holds a delayed acknowledgement, which for messages sent once per tick
+// is the whole interval between them.
 func (conn *Conn) Latency() time.Duration {
-	return time.Duration(conn.sctp.Stats().SmoothedRoundTripTime*float64(time.Second)) / 2
+	stats, ok := conn.ice.GetSelectedCandidatePairStats()
+	if !ok {
+		return 0
+	}
+	return time.Duration(stats.CurrentRoundTripTime*float64(time.Second)) / 2
 }
 
 // SetDeadline is a no-op implementation of [net.Conn.SetDeadline] and returns ErrUnsupported.
@@ -312,9 +330,9 @@ func (conn *Conn) remoteAddr() *Addr {
 	}
 }
 
-// close closes the data channels associated with reliability parameters, then closes each transport
-// of the Conn. It also cancels the background context with the provided cause so that may be returned
-// by current-blocking methods such as [Conn.Read].
+// close cancels the background context with the provided cause, so that may be returned by
+// current-blocking methods such as [Conn.Read], then closes each transport of the Conn. Messages
+// already received stay readable: Pion keeps delivering them after SCTP stops.
 func (conn *Conn) close(cause error) (err error) {
 	conn.once.Do(func() {
 		if cause != nil {
@@ -323,19 +341,27 @@ func (conn *Conn) close(cause error) (err error) {
 		conn.cancel(cause)
 		conn.negotiator.handleClose(conn)
 
-		for _, ch := range conn.snapshotChannels() {
+		channels := conn.snapshotChannels()
+		for _, ch := range channels {
 			if ch != nil {
-				err = errors.Join(err, ch.Close())
+				ch.stop()
 			}
 		}
 
 		err = errors.Join(
-			err,
 			conn.sctp.Stop(),
 			conn.dtls.Stop(),
 			conn.ice.Stop(),
 			conn.gatherer.Close(),
 		)
+		// Pion ends a read loop once SCTP stops, but Receive must not wait on one that never started.
+		time.AfterFunc(readLoopEndTimeout, func() {
+			for _, ch := range channels {
+				if ch != nil {
+					ch.endRead()
+				}
+			}
+		})
 	})
 	return err
 }
@@ -367,10 +393,27 @@ func (conn *Conn) snapshotChannels() [messageReliabilityCapacity]*dataChannel {
 	return conn.channels
 }
 
-// Close closes the 'ReliableDataChannel' and 'UnreliableDataChannel', then closes the SCTP, DTLS,
+// Close waits up to three seconds for the remote peer to acknowledge data already written, then closes
+// the 'ReliableDataChannel' and 'UnreliableDataChannel', then closes the SCTP, DTLS,
 // and ICE transports of the Conn. An error may be returned using [errors.Join], which contains
 // non-nil errors encountered during closure.
 func (conn *Conn) Close() (err error) {
+	conn.drain(closeDrainTimeout)
+	// Closing a Pion data channel discards messages it has yet to deliver, so only do it to
+	// notify a remote peer that is still connected.
+	if conn.ctx.Err() == nil {
+		for _, ch := range conn.snapshotChannels() {
+			if ch != nil {
+				err = errors.Join(err, ch.Close())
+			}
+		}
+	}
+	return errors.Join(err, conn.close(net.ErrClosed))
+}
+
+// Abort closes the Conn like Close, but discards data the remote peer has yet to acknowledge
+// instead of waiting for it. It also ends a Close that is still waiting.
+func (conn *Conn) Abort() error {
 	return conn.close(net.ErrClosed)
 }
 
@@ -380,6 +423,60 @@ func (conn *Conn) Close() (err error) {
 // after the network has recovered, long enough for the client to give up on the connection. An API given to
 // ListenConfig should set it with [webrtc.SettingEngine.SetSCTPRTOMax].
 const SCTPRTOMax = 3 * time.Second
+
+const (
+	// readLoopEndTimeout bounds how long Receive waits after closure for Pion to deliver
+	// messages it already received.
+	readLoopEndTimeout = time.Second
+	// closeDrainTimeout bounds how long [Conn.Close] waits for the remote peer to acknowledge
+	// data already written, so a peer that stopped reading cannot hold Close open. It outlasts
+	// one SCTP retransmission, which waits at least a second, so one lost final message still arrives.
+	closeDrainTimeout = 3 * time.Second
+	// drainPollInterval is how often drain checks the data channels for unacknowledged data.
+	drainPollInterval = 5 * time.Millisecond
+	// closeLinger is how long Close keeps the transports up after the last acknowledgement. On a
+	// busy connection that comes milliseconds after delivery, and a client that sees the closure in
+	// the same frame as a final message may never read it.
+	closeLinger = 100 * time.Millisecond
+)
+
+// drain waits until the remote peer has acknowledged all data written to the data channels,
+// because stopping the SCTP transport discards whatever it still buffers: a final message such as
+// a disconnect would never arrive. Once acknowledged it waits closeLinger. It returns early once the
+// Conn closes for another reason, and gives up after timeout.
+func (conn *Conn) drain(timeout time.Duration) {
+	if conn.bufferedAmount() == 0 {
+		return
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(drainPollInterval)
+	defer ticker.Stop()
+	for conn.bufferedAmount() != 0 {
+		select {
+		case <-conn.ctx.Done():
+			return
+		case <-deadline.C:
+			return
+		case <-ticker.C:
+		}
+	}
+	select {
+	case <-conn.ctx.Done():
+	case <-time.After(closeLinger):
+	}
+}
+
+// bufferedAmount returns the number of bytes written to the open data channels that the remote
+// peer has not acknowledged yet.
+func (conn *Conn) bufferedAmount() (n uint64) {
+	for _, ch := range conn.snapshotChannels() {
+		if ch != nil && ch.ReadyState() == webrtc.DataChannelStateOpen {
+			n += ch.BufferedAmount()
+		}
+	}
+	return n
+}
 
 // isTerminalICEState reports whether an ICE transport can no longer recover.
 func isTerminalICEState(state webrtc.ICETransportState) bool {
@@ -539,13 +636,13 @@ func (conn *Conn) addRemoteCandidate(candidate webrtc.ICECandidate) error {
 // matching the 'a=max-message-size' value in the SDP sent by vanilla peer connections.
 const maxMessageSize = 262143
 
-// parseDescription parses a [sdp.SessionDescription] signaled from a remote connection.
-// It transforms the fields of the [sdp.SessionDescription] into a description, which can be
+// ParseDescription parses a [sdp.SessionDescription] signaled from a remote connection.
+// It transforms the fields of the [sdp.SessionDescription] into a Description, which can be
 // used to start ICE, DTLS, and SCTP transports for a Conn.
 //
 // The function ensures for required attributes: 'ice-ufrag', 'ice-pwd','fingerprint', 'setup'
 // and 'max-message-size'. An error may be returned if any of these attributes are missing or invalid.
-func parseDescription(d *sdp.SessionDescription) (*description, error) {
+func ParseDescription(d *sdp.SessionDescription) (*Description, error) {
 	if len(d.MediaDescriptions) != 1 {
 		return nil, fmt.Errorf("unexpected number of media descriptions: %d, expected 1", len(d.MediaDescriptions))
 	}
@@ -573,7 +670,7 @@ func parseDescription(d *sdp.SessionDescription) (*description, error) {
 	}
 	fingerprintAlgorithm, fingerprintValue := fingerprint[0], fingerprint[1]
 
-	var identity *identityData
+	var identity *RemoteIdentity
 	if attr, ok := d.Attribute("identity"); ok {
 		b, err := base64.StdEncoding.DecodeString(attr)
 		if err != nil {
@@ -627,12 +724,12 @@ func parseDescription(d *sdp.SessionDescription) (*description, error) {
 		candidates = append(candidates, candidate)
 	}
 
-	return &description{
-		ice: webrtc.ICEParameters{
+	return &Description{
+		ICE: webrtc.ICEParameters{
 			UsernameFragment: ufrag,
 			Password:         pwd,
 		},
-		dtls: webrtc.DTLSParameters{
+		DTLS: webrtc.DTLSParameters{
 			Role: role,
 			Fingerprints: []webrtc.DTLSFingerprint{
 				{
@@ -641,11 +738,11 @@ func parseDescription(d *sdp.SessionDescription) (*description, error) {
 				},
 			},
 		},
-		sctp: webrtc.SCTPCapabilities{
+		SCTP: webrtc.SCTPCapabilities{
 			MaxMessageSize: uint32(maxMessageSize),
 		},
-		identity:   identity,
-		candidates: candidates,
+		Identity:   identity,
+		Candidates: candidates,
 	}, nil
 }
 
@@ -696,7 +793,7 @@ func (conn *Conn) trickleCandidates(signaling Signaling) error {
 		}
 		// Signal the local candidate in a goroutine so candidate gathering is never blocked by signaling.
 		// It uses [Conn.Context] as the parent context so signaling stops once the connection is closed.
-		go conn.trickleCandidate(signaling, formatICECandidate(int(candidateIndex.Add(1)-1), *candidate, conn.description.ice, true))
+		go conn.trickleCandidate(signaling, formatICECandidate(int(candidateIndex.Add(1)-1), *candidate, conn.description.ICE, true))
 	})
 	return conn.gatherer.Gather()
 }
@@ -733,29 +830,29 @@ func (conn *Conn) trickleCandidate(signaling Signaling, data string) {
 	}
 }
 
-// description contains parameters necessary for starting ICE, DTLS, and SCTP transport within a Conn.
+// Description contains parameters necessary for starting ICE, DTLS, and SCTP transport within a Conn.
 //
 // It can be created either by parsing a remote [sdp.SessionDescription] or by
 // filling it with local transport parameters before encoding.
 //
 // A negotiator (Listener or Dialer) uses parseDescription after decoding a
 // SignalTypeOffer or SignalTypeAnswer payload into an [sdp.SessionDescription].
-type description struct {
-	ice  webrtc.ICEParameters
-	dtls webrtc.DTLSParameters
-	sctp webrtc.SCTPCapabilities
+type Description struct {
+	ICE  webrtc.ICEParameters
+	DTLS webrtc.DTLSParameters
+	SCTP webrtc.SCTPCapabilities
 
-	identity *identityData
+	Identity *RemoteIdentity
 
-	// candidates are inline ICE candidates included as SDP attributes.
-	candidates []webrtc.ICECandidate
+	// Candidates are inline ICE candidates included as SDP attributes.
+	Candidates []webrtc.ICECandidate
 }
 
 // defaultCandidate returns the ICE candidate to be used as the connection address for the media section in SDP.
 // It returns a zero candidate with false when trickle ICE is enabled or none of the candidates are suitable.
 // See https://webrtc.googlesource.com/src/+/refs/heads/main/api/jsep.cc#43.
-func (desc description) defaultCandidate() (candidate webrtc.ICECandidate, _ bool) {
-	if len(desc.candidates) == 0 {
+func (desc Description) defaultCandidate() (candidate webrtc.ICECandidate, _ bool) {
+	if len(desc.Candidates) == 0 {
 		return candidate, false
 	}
 	var (
@@ -763,7 +860,7 @@ func (desc description) defaultCandidate() (candidate webrtc.ICECandidate, _ boo
 		currentPreference uint16
 		selected          bool
 	)
-	for _, c := range desc.candidates {
+	for _, c := range desc.Candidates {
 		if c.Protocol != webrtc.ICEProtocolUDP || c.Component != uint16(webrtc.ICEComponentRTP) {
 			continue
 		}
@@ -803,10 +900,10 @@ func typePreference(candidate webrtc.ICECandidate) uint16 {
 	}
 }
 
-// encode transforms the description into a [sdp.SessionDescription] and encodes them using the [sdp.SessionDescription.Marshal]
+// Encode transforms the Description into a [sdp.SessionDescription] and encodes them using the [sdp.SessionDescription.Marshal]
 // method. It is called by a negotiator (Listener or Dialer) to signal an offer or answer to the remote connection with the local
 // parameters of each transport within a Conn.
-func (desc description) encode() ([]byte, error) {
+func (desc Description) Encode() ([]byte, error) {
 	d := &sdp.SessionDescription{
 		Version: 0x0,
 		Origin: sdp.Origin{
@@ -827,8 +924,8 @@ func (desc description) encode() ([]byte, error) {
 			{Key: sdp.AttrKeyMsidSemantic, Value: " WMS"},
 		},
 	}
-	if desc.identity != nil {
-		b, err := json.Marshal(desc.identity)
+	if desc.Identity != nil {
+		b, err := json.Marshal(desc.Identity)
 		if err != nil {
 			return nil, fmt.Errorf("encode identity assertion: %w", err)
 		}
@@ -868,19 +965,19 @@ func (desc description) encode() ([]byte, error) {
 	//
 	// This behavior can be only seen on dedicated servers with the
 	// 'nethernet-disable-trickle-ice' setting property set to 'true' (including Realms).
-	for i, candidate := range desc.candidates {
+	for i, candidate := range desc.Candidates {
 		media.Attributes = append(media.Attributes, sdp.Attribute{
 			Key:   sdp.AttrKeyCandidate,
-			Value: formatICECandidate(i, candidate, desc.ice, false),
+			Value: formatICECandidate(i, candidate, desc.ICE, false),
 		})
 	}
 
-	media.WithICECredentials(desc.ice.UsernameFragment, desc.ice.Password)
+	media.WithICECredentials(desc.ICE.UsernameFragment, desc.ICE.Password)
 	media.WithValueAttribute(sdp.AttrKeyICEOptions, "trickle") // ice-options:trickle is always present even if the connection is non-trickle
-	for _, fingerprint := range desc.dtls.Fingerprints {
+	for _, fingerprint := range desc.DTLS.Fingerprints {
 		media.WithFingerprint(fingerprint.Algorithm, fingerprint.Value)
 	}
-	media.WithValueAttribute(sdp.AttrKeyConnectionSetup, desc.connectionRole(desc.dtls.Role).String())
+	media.WithValueAttribute(sdp.AttrKeyConnectionSetup, desc.connectionRole(desc.DTLS.Role).String())
 	media.WithValueAttribute(sdp.AttrKeyMID, "0")
 	media.WithValueAttribute("sctp-port", "5000")
 	media.WithValueAttribute("max-message-size", strconv.FormatUint(maxMessageSize+1, 10))
@@ -889,9 +986,9 @@ func (desc description) encode() ([]byte, error) {
 }
 
 // connectionRole returns a [sdp.ConnectionRole] indicating the local DTLS role. It is called
-// by encode to include the role into the media description of local [sdp.SessionDescription]
+// by Encode to include the role into the media description of local [sdp.SessionDescription]
 // as a [sdp.Attribute] of 'setup'.
-func (desc description) connectionRole(role webrtc.DTLSRole) sdp.ConnectionRole {
+func (desc Description) connectionRole(role webrtc.DTLSRole) sdp.ConnectionRole {
 	switch role {
 	case webrtc.DTLSRoleClient:
 		// The server will send ClientHello to the client.
@@ -946,10 +1043,10 @@ func newConn(api *webrtc.API, gathererOpts webrtc.ICEGatherOptions, id uint64, n
 		sctp:     sctpTransport,
 		gatherer: gatherer,
 
-		description: &description{
-			ice:  iceParams,
-			dtls: dtlsParams,
-			sctp: sctpCapabilities,
+		description: &Description{
+			ICE:  iceParams,
+			DTLS: dtlsParams,
+			SCTP: sctpCapabilities,
 		},
 
 		candidateReceived: make(chan struct{}),
